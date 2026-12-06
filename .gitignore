@@ -1,0 +1,4 @@
+*.pdsbak
+*.hex.asm
+*.workspace
+Project Backups/
