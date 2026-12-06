@@ -2,3 +2,4 @@
 *.hex.asm
 *.workspace
 Project Backups/
+Debug/

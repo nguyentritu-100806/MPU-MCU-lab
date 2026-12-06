@@ -79,7 +79,6 @@ void setTimer0(int duration){
 	timer0_counter=duration/TIMER_CYCLE;
 	timer0_flag=0;
 }
-
 void timer_run(){
 	if(timer0_counter>0){
 		timer0_counter--;
@@ -91,9 +90,9 @@ void timer_run(){
 void updateLEDMatrix(int index) {
 	//trước khi hiển thị thì tắt hết
 	HAL_GPIO_WritePin(GPIOA, ENM0_Pin|ENM1_Pin|ENM2_Pin|ENM3_Pin|ENM4_Pin|ENM5_Pin|ENM6_Pin|ENM7_Pin, GPIO_PIN_RESET);
-	//xuất dữ liệu hàng
+	//xuất dữ liệu cột
 	GPIOB->ODR=	(GPIOB->ODR & 0x00FF)|(matrix_buffer[index]<<8); //8 bit cao tương đương PB8->PB15
-	//xuất dữ liệu từng cột
+	//xuất dữ liệu từng hàng
 	switch (index){
 		case 0: HAL_GPIO_WritePin(GPIOA, ENM0_Pin, GPIO_PIN_SET);//xuất 1 thì cột nối đất->có điện
 		break;
@@ -148,7 +147,7 @@ int main(void)
   MX_TIM2_Init();
   /* USER CODE BEGIN 2 */
   HAL_TIM_Base_Start_IT(&htim2); //kích hoạt Timer 2
-  setTimer0(100); //quét led mỗi 100ms
+  setTimer0(50); //quét led mỗi 50ms
   /* USER CODE END 2 */
 
   /* Infinite loop */
@@ -161,11 +160,12 @@ int main(void)
 	  if(timer0_flag==1){
 		  updateLEDMatrix(index_led_matrix);
 		  index_led_matrix++;
-		  if(index_led_matrix>=MAX_LED_MATRIX)
+		  if(index_led_matrix>=MAX_LED_MATRIX){
 			  index_led_matrix=0;
-
-		  setTimer0(100);//đặt lại timer
+		  }
+		  setTimer0(50);//đặt lại timer
 	  }
+
   }
   /* USER CODE END 3 */
 }
