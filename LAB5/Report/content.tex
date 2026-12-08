@@ -1,0 +1,830 @@
+\section{Lab 5: UART}
+
+\subsection{Mục tiêu}
+
+\begin{itemize}
+    \item Cấu hình UART2 hoạt động ở chế độ bất đồng bộ, tốc độ 9600 baud, 8 bit dữ liệu, không parity và 1 stop bit.
+    
+    \item Cấu hình ADC1 để đọc giá trị cảm biến analog trên chân PA0; giá trị ADC ban đầu được định nghĩa trong khoảng từ $0$ đến $4095$.
+
+    \item Nhận dữ liệu UART bằng ngắt và lưu từng ký tự nhận được vào bộ đệm vòng.
+
+    \item Xây dựng máy trạng thái hữu hạn \texttt{command\_parser\_fsm} để phân tích các chuỗi lệnh \texttt{!RST\#} và \texttt{!OK\#} từ dữ liệu nhận được.
+
+    \item Khi nhận được lệnh \texttt{!RST\#}, đọc giá trị ADC hiện tại và gửi về Terminal theo định dạng \texttt{!ADC=xxxx\#}, trong đó \texttt{xxxx} là giá trị ADC.
+
+    \item Xây dựng máy trạng thái hữu hạn \texttt{uart\_communication\_fsm} để quản lý quá trình truyền và nhận xác nhận \texttt{!OK\#}.
+
+    \item Nếu không nhận được \texttt{!OK\#} trong vòng 3 giây, gửi lại gói tin ADC cũ và tiếp tục lặp lại quá trình cho đến khi nhận được xác nhận.
+
+    \item Sử dụng FSM để tổ chức chương trình theo cấu trúc module hóa, tránh việc xử lý dữ liệu UART trực tiếp trong ngắt.
+
+    \item Sử dụng LED trên chân PA5 để kiểm tra trạng thái hoạt động của chương trình.
+\end{itemize}
+
+\subsection{Cơ sở lý thuyết}
+
+\subsubsection{Giao tiếp UART}
+UART (Universal Asynchronous Receiver/Transmitter) là giao thức truyền thông nối tiếp, không đồng bộ, truyền dữ liệu theo từng bit giữa hai thiết bị. Giao thức này không sử dụng tín hiệu đồng hồ chung mà mỗi bên phải cấu hình cùng một tốc độ truyền, còn gọi là baud rate.
+
+Cấu trúc một khung UART gồm:
+\begin{itemize}
+    \item \textbf{Start bit}: đánh dấu bắt đầu khung dữ liệu.
+    \item \textbf{Data bits}: thường là 8 bit dữ liệu.
+    \item \textbf{Parity bit}: tùy chọn để kiểm tra dữ liệu, trong bài này không sử dụng parity.
+    \item \textbf{Stop bit}: đánh dấu kết thúc khung dữ liệu, trong bài này sử dụng 1 stop bit.
+\end{itemize}
+
+Trong bài thí nghiệm, UART2 của STM32 được cấu hình với các tham số sau:
+\begin{itemize}
+    \item Baud rate: 9600;
+    \item Data bits: 8 bit;
+    \item Parity: None;
+    \item Stop bit: 1 bit;
+    \item Chân truyền: PA2;
+    \item Chân nhận: PA3.
+\end{itemize}
+
+HAL của STM32 hỗ trợ truyền và nhận UART theo hai phương thức: truyền/nhận chủ động hoặc truyền/nhận bằng ngắt. Với phương thức nhận ngắt, hàm \texttt{HAL\_UART\_Receive\_IT()} đăng ký chờ nhận một byte. Khi nhận đủ dữ liệu, hàm callback \texttt{HAL\_UART\_RxCpltCallback()} được gọi để xử lý byte vừa nhận.
+
+\subsubsection{Bộ đệm dữ liệu UART}
+Do tốc độ xử lý của vi điều khiển có thể thấp hơn tốc độ truyền UART, dữ liệu nhận được thường được lưu tạm trong bộ đệm. Trong bài này, bộ đệm được khai báo dưới dạng mảng vòng:
+
+\[
+\texttt{uint8\_t buffer[MAX\_BUFFER\_SIZE]}
+\]
+
+Mỗi byte nhận được được ghi vào mảng \texttt{buffer}, sau đó biến \texttt{index\_buffer} tăng để trỏ đến vị trí ghi tiếp theo. Khi chỉ số này đạt kích thước tối đa của bộ đệm, giá trị được quay trở về 0. Cờ \texttt{buffer\_flag} được đặt để báo cho chương trình chính biết có dữ liệu mới cần xử lý.
+
+Việc sử dụng bộ đệm giúp tránh mất dữ liệu trong quá trình UART phát sinh ngắt liên tục. Tuy nhiên, phần nhận ngắt chỉ lưu dữ liệu, trong khi vòng lặp chính thực hiện việc phân tích chuỗi lệnh để giảm tải cho ngắt.
+
+\subsubsection{Bộ chuyển đổi tương tự - số ADC}
+ADC (Analog-to-Digital Converter) là khối chuyển đổi tín hiệu analog thành tín hiệu số rời rạc. STM32F103 sử dụng ADC 12-bit, có khả năng biểu diễn giá trị ADC trong khoảng:
+
+\[
+0 \leq ADC \leq 4095
+\]
+
+ADC1 được cấu hình đọc tín hiệu trên chân PA0. Giá trị điện áp đầu vào được tính theo công thức:
+
+\[
+V_{in} = \frac{ADC_{value}}{4095}\times V_{REF}
+\]
+
+Trong đó:
+\begin{itemize}
+    \item \(ADC_{value}\) là giá trị số đọc được từ ADC;
+    \item \(V_{REF}\) là điện áp tham chiếu của ADC;
+    \item \(V_{in}\) là điện áp tại chân PA0.
+\end{itemize}
+
+Giá trị ADC có thể được đọc bằng hàm:
+
+\begin{verbatim}
+ADC_value = HAL_ADC_GetValue(&hadc1);
+\end{verbatim}
+
+Giá trị số sau đó được chuyển sang chuỗi ký tự bằng hàm \texttt{sprintf()} rồi truyền qua UART theo định dạng:
+
+\[
+\texttt{!ADC=xxxx\#}
+\]
+
+Trong đó \texttt{xxxx} là giá trị ADC đọc được.
+
+\subsubsection{Máy trạng thái hữu hạn}
+Máy trạng thái hữu hạn (Finite State Machine, FSM) là mô hình điều khiển trong đó hệ thống chỉ tồn tại ở một trạng thái xác định tại mỗi thời điểm. Từ mỗi trạng thái, hệ thống có thể chuyển sang trạng thái khác khi điều kiện tương ứng được thỏa mãn.
+
+FSM gồm ba thành phần chính:
+\begin{itemize}
+    \item Các trạng thái;
+    \item Các điều kiện chuyển trạng thái;
+    \item Hành động thực hiện trong từng trạng thái.
+\end{itemize}
+
+Trong bài thí nghiệm, hai FSM được sử dụng:
+
+\begin{enumerate}
+    \item \texttt{command\_parser\_fsm}: phân tích chuỗi ký tự nhận được để nhận dạng các lệnh \texttt{!RST\#} và \texttt{!OK\#}.
+
+    \item \texttt{uart\_communication\_fsm}: quản lý quá trình gửi gói tin ADC, chờ xác nhận và thực hiện truyền lại khi hết thời gian chờ.
+\end{enumerate}
+
+Việc sử dụng FSM giúp chương trình dễ thiết kế, dễ theo dõi và tránh việc sử dụng nhiều điều kiện lồng ghép phức tạp.
+
+\subsubsection{Bộ phân tích lệnh UART}
+Bộ phân tích lệnh nhận từng byte dữ liệu, không xử lý toàn bộ chuỗi cùng một lúc. Khi gặp ký tự \texttt{!}, FSM bắt đầu vào trạng thái chờ lệnh. Tiếp theo, các ký tự tương ứng được kiểm tra lần lượt cho đến khi gặp ký tự kết thúc \texttt{\#}.
+
+Nếu chuỗi nhận được khớp với \texttt{!RST\#}, FSM đặt:
+\[
+\texttt{command\_flag} = 1,\qquad
+\texttt{command\_data} = \texttt{CMD\_RST}
+\]
+
+Nếu chuỗi nhận được khớp với \texttt{!OK\#}, FSM đặt:
+\[
+\texttt{command\_flag} = 1,\qquad
+\texttt{command\_data} = \texttt{CMD\_OK}
+\]
+
+Cơ chế này cho phép nhận diện lệnh ngay cả khi dữ liệu đến từng ký tự qua ngắt UART.
+
+\subsubsection{Giao thức truyền và kiểm soát lỗi}
+Giao thức truyền dữ liệu trong bài gồm hai phía:
+
+\begin{itemize}
+    \item Terminal gửi yêu cầu \texttt{!RST\#}.
+    \item STM32 đọc giá trị ADC và gửi gói tin \texttt{!ADC=xxxx\#}.
+    \item Terminal gửi lệnh \texttt{!OK\#} để xác nhận đã nhận gói tin.
+\end{itemize}
+
+Trong trường hợp Terminal không gửi \texttt{!OK\#} trong vòng 3 giây, STM32 coi gói tin có thể bị mất hoặc chưa được xác nhận. Khi đó, vi điều khiển sẽ gửi lại gói tin ADC.
+
+Giá trị ADC trong gói tin truyền lại được giữ nguyên theo giá trị đã đọc trước đó. Việc này đảm bảo gói tin retransmission phản ánh đúng lần yêu cầu ban đầu thay vì đọc một giá trị ADC mới.
+
+Cơ chế xác nhận và truyền lại sau một khoảng thời gian chờ được gọi là kiểm soát lỗi bằng cơ chế ARQ (Automatic Repeat reQuest). Ký tự \texttt{!OK\#} đóng vai trò như một tín hiệu ACK (Acknowledgement), trong khi khoảng thời gian 3 giây là timeout của STM32.
+
+\subsubsection{Kiểm soát thời gian bằng \texttt{HAL\_GetTick}}
+Hàm \texttt{HAL\_GetTick()} trả về số millisecond kể từ khi hệ thống khởi động. Thời gian chờ được xác định bằng hiệu:
+
+\[
+\Delta t = HAL\_GetTick() - timer\_start
+\]
+
+Khi \(\Delta t\) đạt hoặc vượt quá 3000 ms, gói tin \texttt{!ADC=xxxx\#} được gửi lại và \texttt{timer\_start} được cập nhật để bắt đầu chu kỳ chờ mới.
+
+Cách kiểm tra thời gian này không làm dừng toàn bộ chương trình bằng hàm \texttt{HAL\_Delay()}, do đó LED vẫn có thể nhấp nháy và các tác vụ khác tiếp tục hoạt động trong vòng lặp chính.
+
+\subsubsection{Điều khiển LED}
+LED đỏ được nối với chân PA5. Việc đảo trạng thái chân GPIO theo chu kỳ 500 ms được thực hiện bằng hàm:
+
+\begin{verbatim}
+HAL_GPIO_TogglePin(LED_RED_GPIO_Port, LED_RED_Pin);
+\end{verbatim}
+
+LED nhấp nháy giúp kiểm tra trực quan rằng chương trình chính vẫn hoạt động bình thường trong quá trình thực hiện giao tiếp UART.
+
+\subsection{Kiến trúc hệ thống}
+\subsubsection{Các khối chính}
+Hệ thống bài thí nghiệm gồm ba khối chính:
+
+\begin{itemize}
+    \item \textbf{Terminal ảo trên Proteus:} Đóng vai trò là thiết bị phía người dùng, thực hiện gửi các lệnh \texttt{!RST\#} và \texttt{!OK\#}, đồng thời hiển thị gói tin \texttt{!ADC=xxxx\#} do STM32 gửi về.
+
+    \item \textbf{Vi điều khiển STM32F103C6:} Tiếp nhận dữ liệu UART bằng ngắt, lưu từng ký tự vào bộ đệm và xử lý dữ liệu thông qua hai máy trạng thái.
+
+    \begin{enumerate}
+        \item \texttt{command\_parser\_fsm} dùng để nhận diện lệnh \texttt{!RST\#} và \texttt{!OK\#}.
+        \item \texttt{uart\_communication\_fsm} dùng để đọc giá trị ADC, truyền gói tin ADC, chờ xác nhận và thực hiện truyền lại sau timeout.
+    \end{enumerate}
+
+    \item \textbf{Các thiết bị ngoại vi:}
+    \begin{enumerate}
+        \item ADC1 đọc giá trị điện áp cảm biến trên chân PA0.
+        \item LED đỏ được nối tại chân PA5 để báo trạng thái hoạt động của chương trình.
+    \end{enumerate}
+\end{itemize}
+
+\subsubsection{Phân chia phần cứng và phần mềm}
+Trong kiến trúc này, các phần cứng và phần mềm được phân chia như sau:
+
+\begin{itemize}
+    \item \textbf{Terminal ảo}: đóng vai trò là thiết bị gửi yêu cầu \texttt{!RST\#}, nhận giá trị ADC theo định dạng \texttt{!ADC=xxxx\#} và gửi xác nhận \texttt{!OK\#} về STM32.
+
+    \item \textbf{UART2}: thực hiện truyền nhận dữ liệu nối tiếp giữa STM32 và Terminal ảo. UART2 được cấu hình ở chế độ bất đồng bộ với tốc độ 9600 baud, 8 bit dữ liệu, không parity và 1 stop bit.
+
+    \item \textbf{ADC1}: đọc điện áp analog trên chân PA0, sau đó chuyển đổi thành giá trị ADC trong khoảng từ 0 đến 4095.
+
+    \item \textbf{Bộ đệm vòng UART}: lưu trữ từng byte nhận được thông qua ngắt \texttt{HAL\_UART\_RxCpltCallback()}.
+
+    \item \textbf{Cờ \texttt{buffer\_flag}}: báo hiệu cho vòng lặp chính rằng có dữ liệu mới trong bộ đệm cần xử lý.
+
+    \item \textbf{FSM phân tích lệnh}: bóc tách dữ liệu trong bộ đệm và nhận dạng các chuỗi \texttt{!RST\#} hoặc \texttt{!OK\#}. Kết quả được lưu thông qua \texttt{command\_flag} và \texttt{command\_data}.
+
+    \item \textbf{FSM giao tiếp UART}: tiếp nhận dữ liệu lệnh, đọc ADC, gửi gói tin về Terminal, chờ xác nhận trong 3 giây và truyền lại gói tin nếu hết thời gian chờ.
+
+    \item \textbf{LED PA5}: đổi trạng thái mỗi 500 ms nhằm chỉ thị chương trình đang hoạt động.
+
+    \item \textbf{Bộ định thời \texttt{HAL\_GetTick}}: cung cấp đồng hồ hệ thống để theo dõi timeout 3 giây.
+\end{itemize}
+\subsubsection{Quy trình hoạt động}
+Quy trình hoạt động của hệ thống được mô tả như sau:
+\begin{enumerate}
+    \item UART nhận từng ký tự từ Terminal và lưu ký tự vào \texttt{buffer}.
+    \item Khi \texttt{buffer\_flag} được đặt, FSM phân tích lệnh được gọi để tìm chuỗi \texttt{!RST\#}.
+    \item Khi nhận được \texttt{!RST\#}, FSM giao tiếp đọc giá trị ADC và truyền gói tin \texttt{!ADC=xxxx\#}.
+    \item STM32 bắt đầu đếm thời gian chờ xác nhận \texttt{!OK\#}.
+    \item Nếu nhận được \texttt{!OK\#}, FSM quay về trạng thái nghỉ.
+    \item Nếu không nhận được \texttt{!OK\#} sau 3 giây, STM32 gửi lại gói tin sử dụng giá trị ADC cũ.
+\end{enumerate}
+
+\subsection{Cấu hình phần cứng và ngoại vi}
+
+\subsubsection{Cấu hình vi điều khiển STM32}
+
+Vi điều khiển sử dụng trong bài thí nghiệm là STM32F103C6. Các ngoại vi được cấu hình thông qua STM32CubeMX như sau:
+
+\begin{table}[H]
+    \centering
+    \caption{Cấu hình phần cứng của hệ thống}
+    \begin{tabular}{|c|c|c|l|}
+        \hline
+        \textbf{Ngoại vi} & \textbf{Chân} & \textbf{Chế độ} & \textbf{Cấu hình} \\
+        \hline
+        UART2 & PA2 & TX & Phát dữ liệu nối tiếp \\
+        \hline
+        UART2 & PA3 & RX & Nhận dữ liệu nối tiếp \\
+        \hline
+        ADC1 & PA0 & Analog & Đọc tín hiệu cảm biến analog \\
+        \hline
+        LED & PA5 & GPIO Output & Mặc định ở trạng thái thấp \\
+        \hline
+    \end{tabular}
+    \label{tab:cau_hinh_ngoai_vi}
+\end{table}
+
+Các thông số chính được cấu hình cho UART2 gồm:
+
+\begin{itemize}
+    \item Chế độ: Asynchronous;
+    \item Baud rate: 9600 bit/s;
+    \item Word length: 8 bit;
+    \item Parity: None;
+    \item Stop bits: 1 stop bit;
+    \item Hardware flow control: Disabled;
+    \item NVIC: bật ngắt nhận UART.
+\end{itemize}
+
+Sau khi dữ liệu được nhận từng byte, hàm ngắt \texttt{HAL\_UART\_RxCpltCallback()} lưu ký tự vào bộ đệm và kích hoạt lại chế độ nhận ngắt bằng hàm \texttt{HAL\_UART\_Receive\_IT()}.
+
+\subsubsection{Cấu hình ADC}
+
+ADC1 được cấu hình để đọc tín hiệu analog từ cảm biến trên chân PA0. Các thông số cấu hình bao gồm:
+
+\begin{itemize}
+    \item ADC channel: Channel 0;
+    \item Data alignment: Right alignment;
+    \item Scan mode: Disabled;
+    \item Discontinuous conversion mode: Disabled;
+    \item Continuous conversion mode: Enabled;
+    \item External trigger: Software start;
+    \item Sampling time: 1.5 cycle.
+\end{itemize}
+
+Chế độ chuyển đổi liên tục cho phép ADC liên tục lấy mẫu tín hiệu từ chân PA0. Giá trị ADC được đọc bằng hàm:
+
+\[
+ADC_{value} = HAL_ADC_GetValue(\&hadc1)
+\]
+
+Giá trị ADC được biểu diễn bằng số nguyên 12-bit trong khoảng từ $0$ đến $4095$. Điện áp tương ứng với giá trị ADC được xác định bởi công thức:
+
+\[
+V_{ADC} = \frac{ADC_{value}}{4095}\times V_{REF}
+\]
+
+Trong đó \(V_{REF}\) là điện áp tham chiếu của ADC. Khi điện áp đầu vào bằng \(5\text{ V}\), giá trị ADC lý thuyết đạt mức lớn nhất là 4095.
+
+\subsubsection{Cấu hình Terminal ảo}
+
+Terminal ảo trong Proteus được sử dụng để mô phỏng máy tính giao tiếp với STM32 thông qua UART. Terminal được cấu hình với các tham số tương ứng với UART2:
+
+\begin{itemize}
+    \item Baud rate: 9600;
+    \item Data bits: 8;
+    \item Parity: None;
+    \item Stop bit: 1.
+\end{itemize}
+
+Terminal thực hiện các chức năng:
+
+\begin{itemize}
+    \item Gửi chuỗi \texttt{!RST\#} để yêu cầu giá trị ADC.
+    \item Hiển thị chuỗi \texttt{!ADC=xxxx\#} nhận được từ STM32.
+    \item Gửi chuỗi \texttt{!OK\#} để xác nhận đã nhận gói tin.
+\end{itemize}
+
+Các chân TX và RX của UART phải được nối chéo nhau trong sơ đồ Proteus: chân TX của STM32 được nối với chân RX của Terminal, còn chân RX của STM32 được nối với chân TX của Terminal.
+
+\subsubsection{Cấu hình LED báo trạng thái}
+
+LED đỏ được cấu hình ở chân PA5 dưới dạng GPIO Output. Chương trình đảo trạng thái LED sau mỗi 500 ms bằng hàm:
+
+\begin{verbatim}
+HAL_GPIO_TogglePin(LED_RED_GPIO_Port, LED_RED_Pin);
+\end{verbatim}
+
+Việc nhấp nháy LED giúp kiểm tra trực quan rằng chương trình chính vẫn hoạt động trong khi STM32 tiếp tục nhận dữ liệu UART và xử lý timeout.
+
+\subsubsection{Sơ đồ nối các thiết bị}
+
+Mối quan hệ nối giữa STM32 và các thiết bị ngoại vi được mô tả như sau:
+
+\begin{itemize}
+    \item PA0 $\leftrightarrow$ ngõ ra của biến trở hoặc mạch cảm biến analog.
+    \item PA2 $\leftrightarrow$ chân RX của Terminal ảo.
+    \item PA3 $\leftrightarrow$ chân TX của Terminal ảo.
+    \item PA5 $\leftrightarrow$ LED đỏ.
+\end{itemize}
+
+Trong một số sơ đồ Proteus, biến trở RV2 và nguồn điện áp có thể được sử dụng để tạo điện áp thay đổi tại chân PA0. Bằng cách điều chỉnh biến trở, điện áp tại PA0 thay đổi và giá trị ADC đọc được cũng thay đổi tương ứng.
+
+\subsection{Biến toàn cục và module định thời phần mềm}
+
+\subsubsection{Các biến toàn cục}
+
+Các biến toàn cục được khai báo để lưu trữ dữ liệu nhận UART, trạng thái máy trạng thái và giá trị ADC trong suốt quá trình chạy chương trình.
+
+\begin{table}[H]
+    \centering
+    \caption{Danh sách các biến toàn cục trong chương trình}
+    \begin{tabular}{|c|c|p{7.5cm}|}
+        \hline
+        \textbf{Biến} & \textbf{Kiểu dữ liệu} & \textbf{Chức năng} \\
+        \hline
+        \texttt{temp} & \texttt{uint8\_t} & Lưu byte dữ liệu nhận được gần nhất từ UART \\
+        \hline
+        \texttt{buffer[]} & \texttt{uint8\_t} & Bộ đệm vòng lưu các byte nhận từ UART \\
+        \hline
+        \texttt{index\_buffer} & \texttt{uint8\_t} & Lưu vị trí ghi dữ liệu tiếp theo trong bộ đệm \\
+        \hline
+        \texttt{buffer\_flag} & \texttt{uint8\_t} & Báo hiệu có dữ liệu mới trong bộ đệm cần xử lý \\
+        \hline
+        \texttt{command\_flag} & \texttt{uint8\_t} & Báo hiệu đã nhận diện được một lệnh hợp lệ \\
+        \hline
+        \texttt{command\_data} & \texttt{uint8\_t} & Lưu mã lệnh \texttt{RST} hoặc \texttt{OK} \\
+        \hline
+        \texttt{ADC\_value} & \texttt{uint32\_t} & Lưu giá trị ADC của gói tin hiện tại \\
+        \hline
+        \texttt{timer\_start} & \texttt{uint32\_t} & Lưu mốc thời gian bắt đầu chu kỳ chờ \texttt{!OK\#} \\
+        \hline
+        \texttt{tx\_buffer[]} & \texttt{char} & Lưu chuỗi dữ liệu chuẩn bị truyền UART \\
+        \hline
+        \texttt{led\_timer} & \texttt{uint32\_t} & Lưu mốc thời gian điều khiển LED nhấp nháy \\
+        \hline
+    \end{tabular}
+    \label{tab:bien_toan_cuc}
+\end{table}
+
+Các hằng số mã lệnh được định nghĩa như sau:
+
+\begin{itemize}
+    \item \texttt{CMD\_NONE}: không có lệnh;
+    \item \texttt{CMD\_RST}: tương ứng với chuỗi \texttt{!RST\#};
+    \item \texttt{CMD\_OK}: tương ứng với chuỗi \texttt{!OK\#}.
+\end{itemize}
+
+Bộ đệm UART được khai báo với kích thước tối đa:
+
+\[
+\texttt{MAX\_BUFFER\_SIZE} = 30
+\]
+
+Sau khi ghi dữ liệu vào cuối bộ đệm, chỉ số \texttt{index\_buffer} được quay trở về 0:
+
+\begin{verbatim}
+buffer[index_buffer++] = temp;
+
+if (index_buffer == MAX_BUFFER_SIZE) {
+    index_buffer = 0;
+}
+\end{verbatim}
+
+Cơ chế này tạo thành bộ đệm vòng, giúp lưu liên tục dữ liệu nhận được và tránh ghi tràn ngoài kích thước đã cấp phát.
+
+\subsubsection{Module định thời phần mềm}
+
+Module định thời phần mềm sử dụng biến đếm thời gian của HAL thay vì sử dụng hàm \texttt{HAL\_Delay()} trong vòng lặp chính. Hàm \texttt{HAL\_GetTick()} trả về số millisecond kể từ khi hệ thống khởi động:
+
+\[
+tick = HAL\_GetTick()
+\]
+
+Khi cần đo khoảng thời gian chờ, chương trình lưu thời điểm bắt đầu vào biến \texttt{timer\_start}. Khoảng thời gian đã trôi qua được xác định bởi:
+
+\[
+\Delta t = HAL\_GetTick() - timer\_start
+\]
+
+Nếu \(\Delta t \geq 3000\) ms, hệ thống xem như đã hết thời gian chờ \texttt{!OK\#}, sau đó gửi lại gói tin ADC:
+
+\begin{verbatim}
+if (HAL_GetTick() - timer_start >= 3000) {
+    sprintf(tx_buffer, "!ADC=%lu#", ADC_value);
+    HAL_UART_Transmit(
+        &huart2,
+        (uint8_t *)tx_buffer,
+        strlen(tx_buffer),
+        100
+    );
+    timer_start = HAL_GetTick();
+}
+\end{verbatim}
+
+Sau khi truyền lại gói tin, mốc thời gian \texttt{timer\_start} được cập nhật để bắt đầu chu kỳ chờ 3 giây tiếp theo.
+
+\subsubsection{Định thời điều khiển LED}
+
+Module định thời cũng được sử dụng để điều khiển LED đỏ tại chân PA5. Đầu tiên, chương trình lưu mốc thời gian ban đầu:
+
+\begin{verbatim}
+led_timer = HAL_GetTick();
+\end{verbatim}
+
+Trong vòng lặp chính, nếu thời gian trôi qua đạt 500 ms thì trạng thái LED được đảo:
+
+\begin{verbatim}
+if (HAL_GetTick() - led_timer >= 500) {
+    HAL_GPIO_TogglePin(LED_RED_GPIO_Port, LED_RED_Pin);
+    led_timer = HAL_GetTick();
+}
+\end{verbatim}
+
+Như vậy, LED nhấp nháy với chu kỳ khoảng 1 giây, trong đó mỗi lần đảo trạng thái được thực hiện sau 500 ms.
+
+\subsubsection{Ưu điểm của định thời bằng phần mềm}
+
+Cách định thời bằng \texttt{HAL\_GetTick()} có các ưu điểm:
+
+\begin{itemize}
+    \item Không làm dừng vòng lặp chính khi đợi timeout;
+    \item Cho phép UART, ADC và LED hoạt động đồng thời;
+    \item Dễ quản lý nhiều khoảng thời gian bằng các biến mốc khác nhau;
+    \item Có thể bổ sung thêm các tác vụ khác trong vòng lặp chính mà không ảnh hưởng đáng kể đến chu kỳ chương trình;
+    \item Tránh việc sử dụng \texttt{HAL\_Delay()}, vốn có thể làm gián đoạn xử lý các tác vụ khác.
+\end{itemize}
+
+Ngoài ra, mã nguồn của chương trình sử dụng thời điểm tick làm cơ sở định thời, do đó nếu hệ thống bị trễ một vài millisecond, lần kiểm tra tiếp theo vẫn có thể xác định chính xác đã đạt timeout hay chưa.
+
+\subsection{Máy trạng thái FSM}
+
+Chương trình sử dụng hai máy trạng thái: \texttt{command\_parser\_fsm} nhận diện lệnh UART và \texttt{uart\_communiation\_fsm} quản lý quá trình truyền nhận dữ liệu.
+
+\subsubsection{FSM phân tích lệnh}
+
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=0.8\textwidth]{fsm_parser.png}
+    \caption{FSM phân tích lệnh UART}
+    \label{fig:fsm_parser}
+\end{figure}
+
+FSM phân tích lệnh bắt đầu ở trạng thái \texttt{PARSER\_INIT}. Khi nhận được ký tự \texttt{!}, FSM chuyển sang trạng thái chờ lệnh. Sau đó, FSM kiểm tra từng ký tự tiếp theo để nhận diện chuỗi \texttt{!RST\#} hoặc \texttt{!OK\#}. Nếu chuỗi không đúng, FSM trở lại trạng thái ban đầu.
+
+\subsubsubsection*{Mô tả các trạng thái}
+
+\begin{itemize}
+    \item \texttt{PARSER\_INIT}: chờ ký tự \texttt{!}.
+    \item \texttt{PARSER\_WAIT\_CMD}: xác định ký tự tiếp theo là \texttt{R} hay \texttt{O}.
+    \item \texttt{PARSER\_RST\_1}, \texttt{PARSER\_RST\_2}, \texttt{PARSER\_RST\_3}: lần lượt kiểm tra các ký tự \texttt{S}, \texttt{T}, \texttt{\#} trong chuỗi \texttt{!RST\#}.
+    \item \texttt{PARSER\_OK\_1}, \texttt{PARSER\_OK\_2}: lần lượt kiểm tra các ký tự \texttt{K}, \texttt{\#} trong chuỗi \texttt{!OK\#}.
+\end{itemize}
+
+Khi nhận đủ chuỗi \texttt{!RST\#}, FSM đặt \texttt{command\_flag = 1} và \texttt{command\_data = CMD\_RST}. Tương tự, chuỗi \texttt{!OK\#} làm FSM đặt \texttt{command\_flag = 1} và \texttt{command\_data = CMD\_OK}.
+
+FSM \texttt{command\_parser\_fsm} có nhiệm vụ nhận từng ký tự trong bộ đệm, sau đó nhận diện chuỗi \texttt{!RST\#} hoặc \texttt{!OK\#}. Khi nhận diện thành công, chương trình cập nhật \texttt{command\_flag} và \texttt{command\_data}. Phần cài đặt FSM được trình bày như sau:
+
+\begin{lstlisting}[language=C, caption={Hàm phân tích lệnh UART}, label={lst:command_parser_fsm}]
+enum ParserState {
+    PARSER_INIT,
+    PARSER_WAIT_CMD,
+    PARSER_RST_1,
+    PARSER_RST_2,
+    PARSER_RST_3,
+    PARSER_OK_1,
+    PARSER_OK_2
+};
+
+enum ParserState parser_state = PARSER_INIT;
+uint8_t read_index = 0;
+
+void command_parser_fsm(void) {
+    while (read_index != index_buffer) {
+        uint8_t ch = buffer[read_index];
+
+        read_index++;
+        if (read_index >= MAX_BUFFER_SIZE) {
+            read_index = 0;
+        }
+
+        switch (parser_state) {
+            case PARSER_INIT:
+                if (ch == '!') {
+                    parser_state = PARSER_WAIT_CMD;
+                }
+                break;
+
+            case PARSER_WAIT_CMD:
+                if (ch == 'R') {
+                    parser_state = PARSER_RST_1;
+                } else if (ch == 'O') {
+                    parser_state = PARSER_OK_1;
+                } else if (ch == '!') {
+                    parser_state = PARSER_WAIT_CMD;
+                } else {
+                    parser_state = PARSER_INIT;
+                }
+                break;
+
+            case PARSER_RST_1:
+                if (ch == 'S') {
+                    parser_state = PARSER_RST_2;
+                } else if (ch == '!') {
+                    parser_state = PARSER_WAIT_CMD;
+                } else {
+                    parser_state = PARSER_INIT;
+                }
+                break;
+
+            case PARSER_RST_2:
+                if (ch == 'T') {
+                    parser_state = PARSER_RST_3;
+                } else if (ch == '!') {
+                    parser_state = PARSER_WAIT_CMD;
+                } else {
+                    parser_state = PARSER_INIT;
+                }
+                break;
+
+            case PARSER_RST_3:
+                if (ch == '#') {
+                    command_flag = 1;
+                    command_data = CMD_RST;
+                    parser_state = PARSER_INIT;
+                } else if (ch == '!') {
+                    parser_state = PARSER_WAIT_CMD;
+                } else {
+                    parser_state = PARSER_INIT;
+                }
+                break;
+
+            case PARSER_OK_1:
+                if (ch == 'K') {
+                    parser_state = PARSER_OK_2;
+                } else if (ch == '!') {
+                    parser_state = PARSER_WAIT_CMD;
+                } else {
+                    parser_state = PARSER_INIT;
+                }
+                break;
+
+            case PARSER_OK_2:
+                if (ch == '#') {
+                    command_flag = 1;
+                    command_data = CMD_OK;
+                    parser_state = PARSER_INIT;
+                } else if (ch == '!') {
+                    parser_state = PARSER_WAIT_CMD;
+                } else {
+                    parser_state = PARSER_INIT;
+                }
+                break;
+
+            default:
+                parser_state = PARSER_INIT;
+                break;
+        }
+    }
+}
+\end{lstlisting}
+
+\subsubsection{FSM giao tiếp UART}
+
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=0.8\textwidth]{fsm_communication.png}
+    \caption{FSM giao tiếp UART}
+    \label{fig:fsm_uart}
+\end{figure}
+
+FSM giao tiếp UART có hai trạng thái:
+
+\begin{itemize}
+    \item \texttt{COMM\_IDLE}: trạng thái nghỉ, FSM chờ lệnh \texttt{CMD\_RST}. Khi nhận được lệnh này, chương trình đọc giá trị ADC, lưu vào \texttt{ADC\_value}, gửi gói tin \texttt{!ADC=xxxx\#} và chuyển sang trạng thái \texttt{COMM\_WAIT\_OK}.
+
+    \item \texttt{COMM\_WAIT\_OK}: trạng thái chờ xác nhận từ Terminal. Nếu nhận được \texttt{CMD\_OK}, FSM quay về trạng thái \texttt{COMM\_IDLE}. Nếu không nhận được xác nhận sau 3000 ms, FSM gửi lại gói tin đã lưu trước đó, đồng thời đặt lại mốc thời gian chờ.
+\end{itemize}
+
+FSM giao tiếp sử dụng hàm \texttt{HAL\_GetTick()} để theo dõi timeout thay vì dùng \texttt{HAL\_Delay()}, giúp chương trình vẫn có thể thực hiện các tác vụ khác trong vòng lặp chính.
+
+FSM \texttt{uart\_communiation\_fsm} quản lý quá trình gửi dữ liệu ADC và chờ xác nhận \texttt{!OK\#}. Khi nhận lệnh \texttt{!RST\#}, chương trình đọc giá trị ADC và gửi gói tin \texttt{!ADC=xxxx\#}. Nếu trong 3 giây không nhận được \texttt{!OK\#}, gói tin đã lưu sẽ được gửi lại.
+
+\begin{lstlisting}[language=C, caption={Hàm giao tiếp UART và xử lý timeout}, label={lst:uart_communication_fsm}]
+enum CommState {
+    COMM_IDLE,
+    COMM_WAIT_OK
+};
+
+enum CommState comm_state = COMM_IDLE;
+
+uint32_t ADC_value = 0;
+uint32_t timer_start = 0;
+char tx_buffer[30];
+
+void uart_communication_fsm(void) {
+    switch (comm_state) {
+        case COMM_IDLE:
+            if (command_flag == 1) {
+                command_flag = 0;
+
+                if (command_data == CMD_RST) {
+                    ADC_value = HAL_ADC_GetValue(&hadc1);
+
+                    int len = sprintf(
+                        tx_buffer,
+                        "\r\n!ADC=%lu#\r\n",
+                        ADC_value
+                    );
+
+                    HAL_UART_Transmit(
+                        &huart2,
+                        (uint8_t *)tx_buffer,
+                        len,
+                        100
+                    );
+
+                    timer_start = HAL_GetTick();
+                    comm_state = COMM_WAIT_OK;
+                }
+            }
+            break;
+
+        case COMM_WAIT_OK:
+            if (command_flag == 1) {
+                command_flag = 0;
+
+                if (command_data == CMD_OK) {
+                    comm_state = COMM_IDLE;
+                    break;
+                }
+            }
+
+            if (HAL_GetTick() - timer_start >= 3000) {
+                int len = sprintf(
+                    tx_buffer,
+                    "!ADC=%lu#\r\n",
+                    ADC_value
+                );
+
+                HAL_UART_Transmit(
+                    &huart2,
+                    (uint8_t *)tx_buffer,
+                    len,
+                    100
+                );
+
+                timer_start = HAL_GetTick();
+            }
+            break;
+
+        default:
+            comm_state = COMM_IDLE;
+            break;
+    }
+}
+\end{lstlisting}
+
+\subsection{Vòng lặp chính trong hàm \texttt{main}}
+
+Sau khi khởi tạo hệ thống, các ngoại vi như ADC và UART được kích hoạt. Chương trình gọi hàm \texttt{HAL\_UART\_Receive\_IT()} để bắt đầu nhận dữ liệu UART bằng cơ chế ngắt và lưu mốc thời gian ban đầu để điều khiển LED.
+
+\begin{lstlisting}[language=C,
+    caption={Khởi tạo UART, ADC và ngắt nhận dữ liệu},
+    label={lst:main_init}]
+HAL_ADC_Start(&hadc1);
+HAL_UART_Receive_IT(&huart2, &temp, 1);
+
+led_timer = HAL_GetTick();
+\end{lstlisting}
+
+Trong vòng lặp chính, chương trình thực hiện ba tác vụ chính:
+
+\begin{enumerate}
+    \item Gọi FSM phân tích lệnh khi có dữ liệu mới trong bộ đệm;
+    \item Gọi FSM giao tiếp UART để xử lý truyền nhận và timeout;
+    \item Điều khiển LED đỏ nhấp nháy theo chu kỳ.
+\end{enumerate}
+
+Phần cài đặt vòng lặp chính được trình bày như sau:
+
+\begin{lstlisting}[language=C,
+    caption={Vòng lặp chính của chương trình},
+    label={lst:main_loop}]
+while (1) {
+    if (buffer_flag == 1) {
+        command_parser_fsm();
+        buffer_flag = 0;
+    }
+
+    uart_communiation_fsm();
+
+    if (HAL_GetTick() - led_timer >= 500) {
+        HAL_GPIO_TogglePin(
+            LED_RED_GPIO_Port,
+            LED_RED_Pin
+        );
+
+        led_timer = HAL_GetTick();
+    }
+}
+\end{lstlisting}
+
+Cờ \texttt{buffer\_flag} được đặt trong hàm \texttt{HAL\_UART\_RxCpltCallback()} mỗi khi nhận được một byte dữ liệu UART. Khi cờ này bằng 1, vòng lặp chính gọi hàm \texttt{command\_parser\_fsm()} để phân tích dữ liệu trong bộ đệm.
+
+Sau khi phân tích, \texttt{buffer\_flag} được đặt lại bằng 0 để chờ dữ liệu UART tiếp theo. Việc xử lý dữ liệu trong vòng lặp chính thay vì trong ngắt giúp phần ngắt chỉ thực hiện công việc đơn giản là lưu byte dữ liệu và kích hoạt lại chế độ nhận.
+
+Hàm \texttt{uart\_communiation\_fsm()} được gọi liên tục để kiểm tra các trạng thái giao tiếp, thực hiện truyền gói tin ADC và xử lý timeout 3 giây.
+
+LED đỏ trên chân PA5 được điều khiển theo cơ chế phần mềm bằng hàm \texttt{HAL\_GetTick()}. Khi khoảng thời gian so với \texttt{led\_timer} đạt hoặc vượt quá 500 ms, trạng thái LED được đảo:
+
+\[
+\Delta t = HAL\_GetTick() - led\_timer
+\]
+
+Nếu \(\Delta t \geq 500\) ms, hàm \texttt{HAL\_GPIO\_TogglePin()} được gọi để đảo trạng thái LED. Sau đó, \texttt{led\_timer} được cập nhật làm mốc thời gian cho chu kỳ tiếp theo.
+
+Cơ chế này cho phép ba tác vụ: phân tích lệnh, quản lý giao tiếp UART và điều khiển LED hoạt động trong cùng một vòng lặp mà không làm dừng toàn bộ chương trình bằng \texttt{HAL\_Delay()}.
+
+\subsection{Kịch bản kiểm thử và kết quả thử nghiệm}
+
+\subsubsection{Môi trường và phương pháp kiểm thử}
+
+Chương trình được kiểm thử bằng cách kết nối STM32 với Terminal ảo trong Proteus. Terminal được cấu hình cùng thông số với UART2: 9600 baud, 8 bit dữ liệu, không parity và 1 stop bit. Tín hiệu analog đầu vào được thay đổi bằng biến trở hoặc nguồn điện áp mô phỏng nối vào chân PA0. Quan sát dữ liệu gửi nhận trên Terminal và trạng thái LED PA5 để đánh giá hoạt động của hệ thống.
+
+\subsubsection{Các kịch bản kiểm thử}
+
+\begin{table}[H]
+    \centering
+    \caption{Kịch bản kiểm thử hệ thống}
+    \label{tab:test_cases}
+    \begin{tabular}{|c|p{3.2cm}|p{4.2cm}|p{5.0cm}|}
+        \hline
+        \textbf{Mã} & \textbf{Kịch bản} & \textbf{Thao tác kiểm thử} & \textbf{Kết quả mong đợi} \\
+        \hline
+        TC01 & Khởi động hệ thống
+        & Khởi chạy mô phỏng STM32 và Terminal.
+        & UART bắt đầu nhận dữ liệu; chương trình chạy bình thường; LED PA5 đổi trạng thái định kỳ. \\
+        \hline
+        TC02 & Yêu cầu dữ liệu ADC hợp lệ
+        & Gửi chuỗi \texttt{!RST\#} từ Terminal.
+        & STM32 nhận diện lệnh, đọc ADC và gửi chuỗi có dạng \texttt{!ADC=xxxx\#}. Giá trị \texttt{xxxx} nằm trong khoảng 0--4095. \\
+        \hline
+        TC03 & Thay đổi điện áp đầu vào
+        & Thay đổi điện áp tại PA0 rồi gửi lại \texttt{!RST\#}.
+        & Giá trị ADC nhận được thay đổi tương ứng với điện áp đầu vào. Điện áp tăng thì giá trị ADC tăng; điện áp giảm thì giá trị ADC giảm. \\
+        \hline
+        TC04 & Nhận xác nhận ACK
+        & Sau khi STM32 gửi gói ADC, gửi chuỗi \texttt{!OK\#} trong vòng 3 giây.
+        & FSM chuyển về trạng thái nghỉ và không gửi lại gói tin sau khi xác nhận. \\
+        \hline
+        TC05 & Kiểm tra timeout và truyền lại
+        & Gửi \texttt{!RST\#} nhưng không gửi \texttt{!OK\#}.
+        & Sau khoảng 3 giây, STM32 gửi lại gói ADC đã lưu. Các lần truyền lại tiếp tục cách nhau khoảng 3 giây cho đến khi nhận ACK. \\
+        \hline
+        TC06 & Kiểm tra giá trị ADC khi truyền lại
+        & Sau lần gửi đầu tiên, thay đổi điện áp PA0 nhưng không gửi \texttt{!OK\#}.
+        & Gói tin truyền lại giữ giá trị ADC đã đọc ở lần yêu cầu ban đầu, không cập nhật theo điện áp mới. \\
+        \hline
+        TC07 & Nhận lệnh không hợp lệ
+        & Gửi chuỗi không thuộc định dạng \texttt{!RST\#} hoặc \texttt{!OK\#}.
+        & FSM không phát sinh lệnh hợp lệ và không gửi gói dữ liệu ADC. \\
+        \hline
+        TC08 & Kiểm tra LED trong khi chờ ACK
+        & Gửi \texttt{!RST\#}, không gửi ACK và quan sát LED PA5.
+        & LED tiếp tục đổi trạng thái định kỳ trong thời gian FSM chờ ACK và thực hiện timeout. \\
+        \hline
+    \end{tabular}
+\end{table}
+
+\subsubsection{Kết quả thử nghiệm}
+
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=0.8\textwidth]{proteus.png}
+    \caption{Kết quả thử nghiệm trên Terminal ảo}
+    \label{fig:test_result}
+\end{figure}
+
+\subsubsection{Phân tích kết quả thử nghiệm}
+
+Kết quả mô phỏng trên Proteus cho thấy Terminal và vi điều khiển STM32 có thể trao đổi dữ liệu qua UART. Khi Terminal gửi lệnh \texttt{!RST\#}, STM32 phản hồi bằng gói tin có định dạng \texttt{!ADC=xxxx\#}. Sau khi nhận được lệnh \texttt{!OK\#}, quá trình truyền lại kết thúc.
+
+Ở lần đo thể hiện trong hình, điện áp đầu vào ADC xấp xỉ \(3.25\,\text{V}\), Terminal hiển thị giá trị \texttt{ADC=2662}. Với ADC 12-bit và điện áp tham chiếu \(V_{REF}=5\,\text{V}\), giá trị lý thuyết được tính như sau:
+
+\[
+ADC_{\text{tính toán}}
+= \frac{V_{in}}{V_{REF}} \times 4095
+= \frac{3.25}{5} \times 4095
+\approx 2661.75
+\approx 2662
+\]
+
+Giá trị tính toán gần trùng với giá trị hiển thị trên Terminal, cho thấy ADC đọc và truyền dữ liệu hoạt động phù hợp với điện áp đầu vào. Sai khác nhỏ nếu có có thể do sai số của phép đo, độ phân giải ADC hoặc cách làm tròn giá trị.
+
+Kết quả cũng cho thấy sau lệnh yêu cầu tiếp theo, giá trị ADC thay đổi từ \texttt{2375} sang \texttt{2662}, phù hợp với việc điện áp đầu vào được điều chỉnh. Khi chưa nhận được xác nhận \texttt{!OK\#}, gói tin chứa giá trị \texttt{2662} được gửi lại nhiều lần. Giá trị lặp lại không thay đổi, phù hợp với yêu cầu giữ lại giá trị ADC đã đọc ở lần gửi ban đầu. Sau khi Terminal gửi \texttt{!OK\#}, STM32 dừng truyền lại.
+
+Như vậy, kết quả mô phỏng thể hiện các chức năng chính của hệ thống: nhận diện lệnh UART, đọc tín hiệu analog bằng ADC, đóng gói và truyền dữ liệu, chờ xác nhận, cũng như gửi lại gói tin khi chưa nhận được xác nhận.
+
+\subsubsection{Nhận xét}
+
+Các kịch bản kiểm thử tập trung đánh giá việc nhận dạng lệnh, đọc và truyền giá trị ADC, xử lý xác nhận ACK, truyền lại khi hết thời gian chờ và hoạt động đồng thời của LED. Khi mô phỏng, cần ghi lại dữ liệu thực tế trên Terminal, giá trị điện áp đầu vào và khoảng thời gian giữa các lần truyền lại để làm căn cứ đánh giá.
